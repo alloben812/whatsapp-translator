@@ -30,7 +30,7 @@ if [ -n "$CWD" ] && [ -d "$CWD" ]; then
 fi
 [ -n "$REPO" ] || REPO="${CLAUDE_PROJECT_DIR:-}"
 [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-LOG="${VERIFY_READ_LOG:-$REPO/.claude/.evidence-reads}"
+
 
 EVIDENCE_RE="${EVIDENCE_RE:-(/evidence/|(^|/)evidence[^/]*$|/checkpoints?/|/проверка-|/отчёт|/отчет|/snapshots?/|/снимок|/журнал|/logs?/|/лог/|/логи/|\.log$|\.png$|\.jpg$|\.jpeg$|\.vtt$|/прогон|/results?/|/reports?/|/результат|/artifacts?/|verdict\.json$)}"
 EXCLUDE_RE="${EVIDENCE_EXCLUDE_RE:-}"
@@ -44,7 +44,7 @@ if [ "$TOOL" = "Bash" ]; then
   if printf '%s' "$COMMAND" | LC_ALL=C grep -E -q '(^|[[:space:]|;&(])(cat|head|tail|sed|less|more|jq|grep|rg|awk|cut|wc|bat|xxd|strings)([[:space:]]|$)'; then
     candidates="$(printf '%s\n' "$COMMAND" | tr ' ' '\n' | grep -E '/|\.(log|png|jpg|jpeg|vtt|json)$' || true)"
   fi
-else
+elif [ "$TOOL" = "Read" ]; then
   candidates="$TARGET"
 fi
 [ -n "$candidates" ] || exit 0
@@ -52,12 +52,14 @@ fi
 RESULTS_RE="${RESULTS_FILES_RE:-^(STATE\.json|state\.json|features\.json|test-results\.json)$}"
 while IFS= read -r c; do
   [ -n "$c" ] || continue
+  case "$c" in /*) path="$c" ;; *) path="${CWD:-$REPO}/$c" ;; esac
+  [ -f "$path" ] && [ -s "$path" ] && [ ! -L "$path" ] || continue
   # файл состояния не доказательство, где бы он ни лежал (results/STATE.json тоже)
   if printf '%s' "$(basename "$c")" | grep -E -q "$RESULTS_RE"; then continue; fi
-  if [ -n "$EXCLUDE_RE" ] && printf '%s' "$c" | LC_ALL=C grep -E -q "$EXCLUDE_RE"; then continue; fi
+  if [ -n "$EXCLUDE_RE" ] && printf '%s\n' "$c" "$path" | LC_ALL=C grep -E -q "$EXCLUDE_RE"; then continue; fi
   if printf '%s' "$c" | LC_ALL=C grep -E -q "$EVIDENCE_RE"; then
-    mkdir -p "$(dirname "$LOG")"
-    printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$c" >> "$LOG"
+    printf '%s' "$INPUT" | python3 -I -B "$(dirname "$0")/../../harness-kit/runtime/reads.py" record "$REPO" || echo 'harness: read hint unavailable' >&2
+    break
   fi
 done <<< "$candidates"
 exit 0

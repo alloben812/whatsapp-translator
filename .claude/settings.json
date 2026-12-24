@@ -27,11 +27,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/harness/merge-guard.sh",
+            "command": "test -s \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/harness/merge-guard.sh && bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/harness/merge-guard.sh || { echo \"harness: hook unavailable\" >&2; exit 2; }",
             "timeout": 10
           }
         ],
-        "matcher": "Bash"
+        "matcher": "^(Bash|mcp__.*github.*)$"
       },
       {
         "hooks": [
@@ -42,6 +42,16 @@
           }
         ],
         "matcher": "Write|Edit"
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "test -s \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/harness/workflow-budget.sh && bash \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/harness/workflow-budget.sh || { echo \"harness: hook unavailable\" >&2; exit 2; }",
+            "timeout": 10
+          }
+        ],
+        "matcher": "^Workflow$"
       }
     ],
     "PostToolUse": [
