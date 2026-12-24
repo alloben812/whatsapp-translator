@@ -3,9 +3,10 @@
 # Печатает: ветку и незакоммиченное, стопки «читать первым» в HANDOFF и
 # стартовых промптах, напоминание про контракт и бюджет прогона.
 # Зачем: формат хэндоффа без принудителя разъезжается (несколько заголовков
-# «читать первым» в одном файле). Хук делает стопку видимой на каждом старте.
+# «читать первым» в одном файле). На старте проверь текущую активность, полный обход по --diagnose.
 set -u
 
+HERE="$(cd "$(dirname "$0")" && pwd -P)" || exit 0
 INPUT="$(cat 2>/dev/null || true)"
 META="$(printf '%s' "$INPUT" | python3 -c "import json,sys
 try:
@@ -27,11 +28,11 @@ fi
 [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$REPO" 2>/dev/null || exit 0
 
-# Журнал доказательств verify-gate живёт одну сессию: на startup и clear обнуляем
-# (только если гейт установлен или журнал уже есть; иначе файл не создаём).
+# Сбрасываем только метку этой сессии.
+# Журнал принадлежит гейту только при включённой проверке.
 if [ "$SOURCE" = "startup" ] || [ "$SOURCE" = "clear" ]; then
-  if [ -f .claude/hooks/harness/verify-gate.sh ] || [ -f .claude/.evidence-reads ]; then
-    : > .claude/.evidence-reads 2>/dev/null || true
+  if [ -f .claude/hooks/harness/verify-gate.sh ] && [ ! -L .claude/.evidence-reads ]; then
+    printf '%s' "$INPUT" | python3 -I -B "$HERE/../../harness-kit/runtime/reads.py" clear "$REPO" 2>/dev/null || true
   fi
 fi
 
@@ -61,20 +62,23 @@ fi
 # Стопки указателей: больше одного заголовка «читать первым / актуальная точка»
 # в одном HANDOFF или стартовом промпте. Локаль C: без диапазонов кириллицы.
 STACK_RE='читать первым|Читать первым|ЧИТАТЬ ПЕРВЫМ|читай первым|(^|[ #*_])(Актуальн|актуальн)[^ ]* (контрольн[^ ]* )?точка|Текущая точка|ТЕКУЩАЯ ТОЧКА|Сначала прочитай|СНАЧАЛА ПРОЧИТАЙ|read first|Read first|READ FIRST'
-found=0
+
 while IFS= read -r f; do
   [ -f "$f" ] || continue
   n="$(LC_ALL=C grep -E -c "^#+.*(${STACK_RE})" "$f" 2>/dev/null || true)"
   n="${n:-0}"
   if [ "$n" -ge 2 ] 2>/dev/null; then
-    found=1
+
     echo "Стопка указателей: $f · $n заголовков. Сверни верх в четыре блока (Сейчас / Сделано, не повторять / Дальше / Решения владельца), историю в файл истории, принятый в репозитории (по умолчанию HANDOFF-история.md)."
   fi
-done < <( { git -c core.quotepath=false ls-files -- '*HANDOFF.md' '.claude/commands/*.md' 2>/dev/null; [ -f .claude/harness-kit/entry-files ] && grep -v '^#' .claude/harness-kit/entry-files; } | sort -u)
-if [ "$found" -eq 0 ]; then
-  echo "Стопок «читать первым» в HANDOFF и стартовых промптах нет."
-fi
-
-echo "Контракт: до первого действия проверь в стартовом промпте пять строк (Результат / Не делаем / Готово когда / Останавливаюсь если / Кто принимает) и строку «Бюджет». Если их нет, допиши по .claude/harness-kit/templates/СТАРТ-шаблон.md и спроси владельца, верно ли."
-echo "Конец хода текстом при открытых пунктах не считается завершением: если пункты контракта открыты, ничто не ждёт решения владельца и следующий шаг не тяжёлая работа, делай его в этом же ходе."
-exit 0
+done < <(
+  if [ "${1:-}" = "--diagnose" ]; then
+    git -c core.quotepath=false ls-files -- '*HANDOFF.md' '.claude/commands/*.md'
+    [ ! -f .claude/harness-kit/entry-files ] || grep -v '^#' .claude/harness-kit/entry-files
+  elif [ -n "${HARNESS_ENTRY:-}" ]; then
+    echo "$HARNESS_ENTRY"
+  elif [ -f HANDOFF.md ]; then
+    echo HANDOFF.md
+  fi
+)
+echo "Контракт и бюджет до прогона. Проверка результата и квитанция до сдачи. Полная диагностика в selfcheck.sh."

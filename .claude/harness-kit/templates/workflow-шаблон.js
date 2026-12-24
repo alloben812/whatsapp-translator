@@ -15,15 +15,20 @@ export const meta = {
   ],
 }
 
-// Роли моделей: читатели и скептики на дешёвой модели (sonnet), критик на сильной (opus),
-// синтез в окне оператора или на сильной модели с комментарием, почему не в окне.
-// Параметры прогона приходят через args (Workflow({ args: {...} })).
-// Пример: { wt: '/абсолютный/путь/к/worktree', today: '2026-10-28', budgetTokens: 1500000, maxAgents: 12 }
-const WT = (args && args.wt) || '.'
-const TODAY = (args && args.today) || 'ДАТА-НЕ-ПЕРЕДАНА'
-const MAX_AGENTS = (args && args.maxAgents) || 12
-const RESERVE = 80000 // токенов на синтез и критика, не тратить на разведку
-
+// args: wt, today, maxAgents (all child calls), usedCalls, models by role.
+// For the Workflow hook also pass budgetFile, approval, task, contract, client,
+// scope, estimate. The host output-token directive is independent.
+const cfg = args || {}
+const WT = cfg.wt || '.'
+const TODAY = cfg.today || 'ДАТА-НЕ-ПЕРЕДАНА'
+const models = cfg.models || {}
+const cap = cfg.maxAgents
+const paid = cfg.usedCalls === undefined ? 0 : cfg.usedCalls
+let left = Number.isSafeInteger(cap) && Number.isSafeInteger(paid) && paid >= 0 ? cap - paid : 0
+const initial = left
+let position = 0
+let cached = 0
+const failures = []
 const COMMON = `Репозиторий: ${WT}. Сегодня ${TODAY}. Работаешь только на чтение.
 Каждое утверждение с путём к файлу и строкой. Факты проверяй по git и файлам;
 сводные файлы и HANDOFF могут быть устаревшими и доказательством не считаются. У каждого источника
@@ -43,13 +48,13 @@ const FINDINGS = {
 const VERDICT = {
   type: 'object',
   properties: {
-    refuted: { type: 'boolean' },
+    status: { type: 'string', enum: ['confirmed', 'refuted', 'unknown'] },
     confidence: { type: 'string', enum: ['низкая', 'средняя', 'высокая'] },
     reasoning: { type: 'string' },
     corrections: { type: 'array', items: { type: 'string' } },
     evidence_files: { type: 'array', items: { type: 'string' } },
   },
-  required: ['refuted', 'confidence', 'reasoning', 'corrections', 'evidence_files'],
+  required: ['status', 'confidence', 'reasoning', 'corrections', 'evidence_files'],
 }
 const CRITIC = {
   type: 'object',
@@ -57,60 +62,117 @@ const CRITIC = {
     contradictions: { type: 'array', items: { type: 'string' } },
     stale_sources: { type: 'array', items: { type: 'string' } },
     gaps: { type: 'array', items: { type: 'string' } },
-    verdict: { type: 'string' },
+    verdict: { type: 'string', enum: ['checked', 'unresolved'] },
   },
   required: ['contradictions', 'stale_sources', 'gaps', 'verdict'],
 }
 
-function enoughBudget(label) {
-  if (budget.total && budget.remaining() < RESERVE) {
-    log(`Бюджет: осталось ${Math.round(budget.remaining() / 1000)}k, пропускаю ${label}`)
-    return false
-  }
-  return true
-}
-
-phase('Разведка')
 const ZONES = [
   { key: 'ЗОНА-1', prompt: 'ЧТО ЧИТАТЬ И ЧТО ВЫЯСНИТЬ' },
   { key: 'ЗОНА-2', prompt: 'ЧТО ЧИТАТЬ И ЧТО ВЫЯСНИТЬ' },
-].slice(0, MAX_AGENTS)
-log(`Разведка: ${ZONES.length} зон, бюджет ${budget.total ? budget.total : 'не задан'}`)
-const scouting = (await parallel(ZONES.map(z => () =>
-  enoughBudget(`разведка ${z.key}`)
-    ? agent(`${COMMON}\n\n${z.prompt}`, { label: `разведка:${z.key}`, phase: 'Разведка', schema: FINDINGS, model: 'sonnet' })
-    : Promise.resolve(null)
-))).filter(Boolean)
-if (scouting.length < ZONES.length) log(`Пропущено зон: ${ZONES.length - scouting.length} (бюджет или сбой)`)
+]
+const LENSES = ['Есть ли доказательства и независимые источники?', 'Нет ли противоречий и пропущенных ограничений?']
+const minimum = ZONES.length + 1 + LENSES.length + 1
+function stopped(reason) {
+  log(reason)
+  return { complete: false, reason, calls: initial - left, positions: position, failures }
+}
+if (cfg.estimate !== undefined || cfg.budgetFile !== undefined) {
+  if (!Number.isSafeInteger(cfg.estimate?.calls) || left > cfg.estimate.calls) {
+    return stopped('Прогноз не покрывает доступные вызовы. Сверьте лимит и резерв до старта.')
+  }
+}
+// resumeFromRunId lives on the tool, outside args. Repeat the original plan
+// in args; firstUncached > 1 asserts a confirmed, identical cached prefix.
+const replay = cfg.positions !== undefined || cfg.firstUncached !== undefined || cfg.resumeFromRunId
+if (replay) {
+  const first = cfg.firstUncached === undefined ? 1 : cfg.firstUncached
+  if (!Number.isSafeInteger(cfg.positions) || !Number.isSafeInteger(first) ||
+      first < 1 || first > cfg.positions || first - 1 > paid ||
+      cfg.positions < minimum || (cfg.positions - minimum) % LENSES.length !== 0 ||
+      cfg.positions - first + 1 > left) {
+    return stopped('Недостаточный или неизвестный резерв повтора')
+  }
+  cached = first - 1
+}
+const planned = replay ? cfg.positions : initial
+if (planned < minimum) return stopped('Бюджет меньше минимума обязательных фаз: ' + minimum)
+// Personal profile. Put only explicit, approved client model names here.
+const allowed = ['haiku','sonnet']
+if (['reader','synthesis','judge','critic'].some(role => !allowed.includes(models[role]))) {
+  return stopped('Укажите разрешённые модели по ролям: haiku или sonnet')
+}
+
+// Optional exact count when every item is mandatory. Keep exploratory runs separate.
+const required = cfg.requiredCandidates
+if (required !== undefined) {
+  if (!Number.isSafeInteger(required) || required < 1) {
+    return stopped('Не задано корректное число обязательных позиций')
+  }
+  const needed = ZONES.length + 2 + LENSES.length * required
+  if (!Number.isSafeInteger(needed) || planned < needed || (replay && planned !== needed)) {
+    return stopped('Для полного плана нужно позиций: ' + needed + '. Сверьте предел и повтор.')
+  }
+}
+
+async function call(role, label, stage, schema, prompt) {
+  const hit = position < cached
+  if (position >= planned || (!hit && (left <= 0 || (budget.total != null && budget.remaining() <= 0)))) {
+    failures.push(label)
+    return null
+  }
+  position++
+  if (!hit) left-- // issue synchronously, including failed attempts
+  try {
+    const value = await agent(COMMON + '\n\n' + prompt, { model: models[role], label, phase: stage, schema })
+    if (value == null) failures.push(label)
+    return value
+  } catch (error) {
+    failures.push(label)
+    return null
+  }
+}
+
+function evidence(list) {
+  return Array.isArray(list) && list.length > 0 && list.every(v => typeof v === 'string' && v.trim())
+}
+function findings(result) {
+  return result && evidence(result.files_read) && Array.isArray(result.items) &&
+    result.items.length > 0 && result.items.every(item => item && evidence([item.claim, item.evidence]))
+}
+
+phase('Разведка')
+const scouting = await parallel(ZONES.map(z => () =>
+  call('reader', z.key, 'Разведка', FINDINGS, z.prompt)))
+if (scouting.some(x => !findings(x))) return { ...stopped('Разведка не завершена'), scouting }
 
 phase('Синтез')
-const synth = enoughBudget('синтез')
-  ? await agent(`${COMMON}\n\nСобери карту из результатов разведки (JSON ниже). Кандидаты нумеруй.\n${JSON.stringify(scouting)}`,
-      { label: 'синтез', phase: 'Синтез', schema: FINDINGS, model: 'opus' }) // синтез агентом, не в окне: прогон идёт без оператора
-  : null
-const candidates = (synth && synth.items) ? synth.items.slice(0, MAX_AGENTS) : []
-if (synth && synth.items && synth.items.length > candidates.length) log(`Кандидатов отброшено по лимиту агентов: ${synth.items.length - candidates.length}`)
+const synth = await call('synthesis', 'синтез', 'Синтез', FINDINGS,
+  'Собери проверяемые утверждения из фактов. ' + JSON.stringify(scouting))
+if (!findings(synth)) return { ...stopped('Нет кандидатов'), scouting, synth }
 
+if (required !== undefined && synth.items.length !== required) {
+  return { ...stopped('Изменилось число обязательных позиций'), scouting, synth }
+}
+
+// Reserve one slot for the critic. Never run half a panel.
+const panels = Math.floor((planned - position - 1) / LENSES.length)
+if (replay && synth.items.length < panels) return stopped('Состав повтора изменился')
+const candidates = synth.items.slice(0, panels)
+const dropped = synth.items.slice(candidates.length)
 phase('Проверка')
-const LENSES = [
-  'линза «уже есть или не нужно»: докажи, что это уже реализовано или боли нет',
-  'линза «не взлетит»: докажи, что нет исполнителя, окружения, критерия готово или это противоречит решениям владельца',
-]
-const judged = await parallel(candidates.map(c => () =>
-  parallel(LENSES.map((lens, i) => () =>
-    enoughBudget(`скептик ${i + 1}`)
-      ? agent(`${COMMON}\n\nКандидат: ${JSON.stringify(c)}\nТы скептик, ${lens}. Если не уверен, refuted=true.`,
-          { label: `скептик${i + 1}`, phase: 'Проверка', schema: VERDICT, model: 'sonnet' })
-      : Promise.resolve(null)
-  )).then(votes => ({ candidate: c, votes: votes.filter(Boolean) }))
-))
+const judged = await parallel(candidates.map(c => async () => {
+  const votes = await parallel(LENSES.map((lens, i) => () =>
+    call('judge', 'проверка ' + (i+1), 'Проверка', VERDICT,
+      lens + ' По данным выбери confirmed, refuted или unknown. Недостаточно данных = unknown. ' + JSON.stringify(c))))
+  return { candidate: c, votes }
+}))
 
 phase('Критик')
-const critic = !enoughBudget('критик') ? null : await agent(`${COMMON}\n\nТы критик полноты и калибровки. Ниже кандидаты и вердикты скептиков.
-Найди: где скептики противоречат друг другу, где вердикт опирается на устаревший
-источник, что не прочитано. Единодушие судей без разбора расхождений не считается
-качеством.\n${JSON.stringify(judged)}`, { label: 'критик', phase: 'Критик', schema: CRITIC, model: 'opus' })
-
-return { scouting, synth, judged, critic, dropped_zones: ZONES.length - scouting.length }
-// После завершения оператор пишет в HANDOFF строку «Прогоны»: дата, runId,
-// модель/effort, токены, минуты, результат, команда Workflow({scriptPath, resumeFromRunId}).
+const critic = await call('critic', 'критик', 'Критик', CRITIC,
+  'Сверь с первоисточниками, включая контрольный пример при единогласии. Разбери расхождения и пробелы. При сомнениях верни unresolved. ' + JSON.stringify(judged))
+const unresolved = judged.some(j => !j || j.votes.some(v => !v || !['confirmed', 'refuted'].includes(v.status) ||
+  !evidence(v.evidence_files) || v.status !== j.votes[0].status))
+return { scouting, synth, judged, critic, dropped, calls: initial-left, positions: position, failures,
+  complete: Boolean(critic && critic.verdict === 'checked' && [critic.gaps, critic.contradictions, critic.stale_sources].every(a => Array.isArray(a) && a.length === 0) && !failures.length && !dropped.length && !unresolved) }
+// complete records phase coverage only. Independent acceptance remains separate.

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Харнесс-кит, PreToolUse для Write и Edit. Запрещает запись в файл состояния
 # (STATE.json, state.json, features.json, test-results.json), если за последние
-# 30 минут в сессии не открыт ни один файл-доказательство (см. track-read.sh).
-# Журнал обнуляется SessionStart-хуком на startup и clear, а не после каждой
+# 30 минут в сессии нет отметки чтения доказательства (см. track-read.sh).
+# Метка текущей сессии снимается SessionStart-хуком на startup и clear, а не после каждой
 # записи: правка одного state-файла несколькими Edit подряд проходит.
 # Это защита от невнимательности, не граница безопасности: обходится через Bash.
 # Защищает от невнимательности, не от злого умысла.
@@ -30,15 +30,9 @@ if [ -n "$CWD" ] && [ -d "$CWD" ]; then
 fi
 [ -n "$REPO" ] || REPO="${CLAUDE_PROJECT_DIR:-}"
 [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-LOG="${VERIFY_READ_LOG:-$REPO/.claude/.evidence-reads}"
 WINDOW_MIN="${EVIDENCE_WINDOW_MIN:-30}"
-
-fresh=""
-if [ -s "$LOG" ]; then
-  fresh="$(find "$LOG" -mmin "-${WINDOW_MIN}" 2>/dev/null || true)"
-fi
-if [ -z "$fresh" ]; then
-  python3 -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Файл состояния менять нельзя: за последние "+sys.argv[1]+" минут в этом checkout не открыт ни один файл-доказательство (артефакт прогона, лог, чекпоинт, скриншот, снимок). Сначала прочитай доказательство (Read или cat), затем повтори запись. Правило: меняются только status и evidence, формулировки пунктов неизменяемы."}}, ensure_ascii=False))' "$WINDOW_MIN"
+if ! printf '%s' "$INPUT" | python3 -I -B "$(dirname "$0")/../../harness-kit/runtime/reads.py" check "$REPO"; then
+  python3 -c 'import json,sys; print(json.dumps({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Файл состояния менять нельзя: за последние "+sys.argv[1]+" минут в этой сессии нет отметки чтения доказательства (артефакт прогона, лог, чекпоинт, скриншот, снимок). Сначала прочитай доказательство (Read или cat), затем повтори запись. Правило: меняются только status и evidence, формулировки пунктов неизменяемы."}}, ensure_ascii=False))' "$WINDOW_MIN"
   exit 0
 fi
 exit 0
